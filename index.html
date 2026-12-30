@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Delete your GameTry account | RUTTORE</title>
+<style>
+body{margin:0;background:#0f1117;color:#e8eaf0;font:16px/1.55 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:24px 16px}
+h1{font-size:24px}h2{font-size:18px;margin-top:28px}
+input[type=text],input[type=password]{box-sizing:border-box;width:100%;padding:12px;margin:6px 0;border-radius:10px;border:1px solid #333a4a;background:#181b24;color:inherit;font:inherit}
+button{width:100%;padding:13px;margin-top:10px;border:0;border-radius:10px;background:#dc2626;color:#fff;font:600 16px system-ui}
+button:disabled{opacity:.5}
+label{display:block;margin-top:8px}
+#msg{white-space:pre-wrap;margin-top:14px}
+a{color:#7aa2ff}
+</style>
+</head>
+<body>
+<main>
+<h1>Delete your GameTry account</h1>
+<p>GameTry by RUTTORE. This permanently deletes your account and data. It cannot be undone.</p>
+<h2>Steps</h2>
+<ol><li>Enter your GameTry username and password.</li><li>Tick the confirmation box.</li><li>Press Delete and keep this page open until it says it is finished.</li></ol>
+<form id="f">
+<input id="u" type="text" placeholder="Username" autocomplete="username" autocapitalize="none" required>
+<input id="p" type="password" placeholder="Password" autocomplete="current-password" required>
+<label><input id="ok" type="checkbox" required> I understand my games, earnings and pending withdrawals will be lost forever.</label>
+<button id="btn">Delete everything</button>
+</form>
+<div id="msg" role="status"></div>
+<h2>What is deleted</h2>
+<p>Login account, profile, date of birth and country, uploaded games and backups, settings, likes, follows, followers, view and ad marks, reports, messages, monetization appeals, earnings and withdrawal records.</p>
+<h2>What is kept</h2>
+<p>A deletion record (internal account ID and date) to prevent payment abuse, any ban record, game removal records, and anonymous view and play totals. These are kept with no fixed end date.</p>
+<p>Cannot sign in? Email <a href="mailto:gametrysupport@gmail.com">gametrysupport@gmail.com</a> with your username.</p>
+</main>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {getAuth,signInWithEmailAndPassword,deleteUser,signOut,setPersistence,inMemoryPersistence} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import {getFirestore,collection,doc,getDoc,getDocs,setDoc,deleteDoc,query,where,runTransaction,increment} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const app=initializeApp({apiKey:"AIzaSyABHj-Lv2vUKLwF3-tiAE_HKE9xGLS-v2c",projectId:"gametra-33427",appId:"1:156969809282:web:641faf5f73fe39d5c3cb9b"});
+const auth=getAuth(app), db=getFirestore(app);
+const $=id=>document.getElementById(id);
+const say=t=>$("msg").textContent=t;
+// Same login e-mail format as the Android app
+const mail=u=>[...new TextEncoder().encode(u.toLowerCase())].map(b=>b.toString(16).padStart(2,"0")).join("")+"@gametra.app";
+
+async function wipe(user,name){
+  const uid=user.uid, failed=[];
+  const step=async(label,fn)=>{say("Deleting: "+label+"...");try{await fn()}catch(e){console.error(label,e);failed.push(label+" ("+(e.code||e.message)+")")}};
+  const del=(...p)=>deleteDoc(doc(db,...p));
+  const all=async(...p)=>(await getDocs(collection(db,...p))).docs;
+  const own=async(col,field,val=uid)=>(await getDocs(query(collection(db,col),where(field,"==",val)))).docs;
+  const empty=async(...p)=>{for(const d of await all(...p))await deleteDoc(d.ref)};
+  const tree=async(...p)=>{await empty(...p,"parts");await del(...p)};
+
+  // Permission marker: the security rules allow the deletes only when this exists
+  await setDoc(doc(db,"deletions",uid),{at:Date.now()});
+
+  let games=[], prefs={};
+  await step("your game list",async()=>{games=await own("live","uid")});
+  await step("settings backup",async()=>{
+    const parts=await all("users",uid,"kv","playloop","parts");
+    parts.sort((a,b)=>a.id-b.id);
+    try{prefs=JSON.parse(parts.map(d=>d.data().d).join("")||"{}")}catch{prefs={}}
+  });
+
+  // Likes and follows: remove the mark and lower the public count together
+  const unmark=async(col,key)=>{
+    const total=doc(db,col,key), mark=doc(db,col,key,"by",uid);
+    await runTransaction(db,async t=>{
+      if(!(await t.get(mark)).exists())return;
+      t.delete(mark);t.set(total,{n:increment(-1)},{merge:true});
+    });
+  };
+  await step("likes",async()=>{for(const d of await all("likes"))await unmark("likes",d.id)});
+  await step("following",async()=>{
+    const saved=await all("users",uid,"following");
+    const names=new Set([...saved.map(d=>d.id),...(prefs.follow||[]).map(n=>n.toLowerCase())]);
+    for(const n of names){if(n!==name)await unmark("followers",n);await del("users",uid,"following",n)}
+  });
+  await step("view marks",async()=>{for(const d of await all("views"))await del("views",d.id,"by",uid)});
+  await step("ad marks",async()=>{
+    const owners=new Set((await own("live","status","live")).map(d=>d.data().uid).filter(Boolean));
+    for(const o of owners)await del("adstats",o,"by",uid);
+  });
+
+  const uploadIds=new Set(games.map(g=>g.id));
+  await step("upload list",async()=>{for(const d of await all("users",uid,"uploads"))uploadIds.add(d.id)});
+  await step("upload backups",async()=>{for(const id of uploadIds)await tree("users",uid,"uploads",id)});
+  for(const g of games)await step("game "+(g.data().title||g.id),async()=>{
+    await empty("views",g.id,"by");await empty("likes",g.id,"by");
+    await del("views",g.id);await del("likes",g.id);await del("stats",g.id);
+    await tree("live",g.id); // last: the rules check ownership from this document
+  });
+  await step("file records",async()=>{for(const d of await own("filehashes","uid"))await deleteDoc(d.ref)});
+  await step("reports",async()=>{for(const d of await own("reports","by"))await deleteDoc(d.ref)});
+  await step("messages",async()=>{for(const d of await own("messages","to"))await deleteDoc(d.ref)});
+
+  // Earnings must go before withdrawals, so a balance can never be withdrawn twice
+  await step("earnings",async()=>{await del("earnings",uid);await del("revenue",uid)});
+  await step("withdrawals",async()=>{for(const d of await own("withdrawals","uid"))await deleteDoc(d.ref)});
+  await step("monetization",async()=>{await del("mon",uid);await del("monadm",uid)});
+  await step("ad statistics",async()=>{await empty("adstats",uid,"by");await del("adstats",uid)});
+  await step("settings",async()=>{await empty("users",uid,"kv","playloop","parts");await del("users",uid,"kv","playloop");await del("playlimit",uid)});
+
+  if(!failed.length){
+    await step("profile",async()=>{
+      const pub=await getDoc(doc(db,"public",name));
+      if(pub.exists()&&pub.data().uid===uid){
+        await empty("followers",name,"by");await del("followers",name);
+        for(const d of await own("verified","u",pub.data().u))await deleteDoc(d.ref);
+        await del("public",name);
+      }
+      await del("accounts",uid);
+    });
+  }
+  if(failed.length)throw new Error("Some data could not be deleted, so your login was kept. Try again or email support.\n\n"+failed.join("\n"));
+  await deleteUser(user);
+}
+
+$("f").addEventListener("submit",async e=>{
+  e.preventDefault();
+  const name=$("u").value.trim().toLowerCase();
+  if(!/^[a-z0-9_.]{3,20}$/.test(name))return say("Enter a valid username.");
+  $("btn").disabled=true;say("Signing in...");
+  try{
+    await setPersistence(auth,inMemoryPersistence);
+    const {user}=await signInWithEmailAndPassword(auth,mail(name),$("p").value);
+    await wipe(user,name);
+    $("f").reset();$("f").hidden=true;
+    say("Finished. Your account and data have been deleted.");
+  }catch(err){
+    say(/invalid-credential|wrong-password|user-not-found/.test(err.code||"")?"Wrong username or password.":err.message);
+    await signOut(auth).catch(()=>{});
+    $("btn").disabled=false;
+  }
+});
+</script>
+</body>
+</html>
